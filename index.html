@@ -1,0 +1,1615 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Control de peso</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .paper{
+      background-image: linear-gradient(to bottom, rgba(15,23,42,0.04) 1px, transparent 1px);
+      background-size: 100% 28px;
+    }
+    .safe-bottom{ padding-bottom: max(env(safe-area-inset-bottom), 1rem); }
+    .safe-top{ padding-top: max(env(safe-area-inset-top), 0.75rem); }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+  <div id="app" class="min-h-screen flex flex-col"></div>
+
+<script>
+/* =========================================================
+   CONTROL DE PESO — V10 (INTEGRADO + FOTOS INICIAL/ACTUAL)
+   ✅ HOY: consumidas (MyFitnessPal) + activas (reloj) + referencia => déficit/superávit
+   ✅ PROGRESO: peso/cintura + gráfica + demo
+   ✅ FOTOS: inicial (se mantiene) + actual (reemplaza) — máximo 2 fotos
+   ✅ DIARIO: entradas ver/eliminar
+   ✅ AJUSTES: export/import, reparar, reset total
+   ✅ RESET TOTAL: borra LocalStorage + IndexedDB
+   ✅ PROGRESO blindado + auto-reparación
+   ========================================================= */
+
+/* ---------- Utils ---------- */
+const $ = (sel, root=document) => root.querySelector(sel);
+const $$ = (sel, root=document) => Array.from(root.querySelectorAll(sel));
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({
+  '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+}[c]));
+const fmtDate = (d) => {
+  const dt = (d instanceof Date) ? d : new Date(d);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth()+1).padStart(2,'0');
+  const day = String(dt.getDate()).padStart(2,'0');
+  return `${y}-${m}-${day}`;
+};
+const fmtShort = (yyyy_mm_dd) => {
+  if (!yyyy_mm_dd || String(yyyy_mm_dd).length !== 10) return "";
+  const s = String(yyyy_mm_dd);
+  return `${s.slice(8,10)}/${s.slice(5,7)}`;
+};
+const todayStr = () => fmtDate(new Date());
+const toInt = (v) => {
+  const n = Number(String(v).trim().replace(",", "."));
+  if (!Number.isFinite(n)) return null;
+  return Math.round(n);
+};
+const coerceNumOrNull = (x) => {
+  const n = Number(String(x).replace(",", "."));
+  return Number.isFinite(n) ? n : null;
+};
+const isValidDateStr = (s) => (typeof s === "string") && /^\d{4}-\d{2}-\d{2}$/.test(s);
+const safeStr = (x) => (typeof x === "string" ? x : (x == null ? "" : String(x)));
+const safeDate = (x) => isValidDateStr(x) ? x : null;
+const uid = () => (crypto?.randomUUID ? crypto.randomUUID() : (Date.now()+"-"+Math.random().toString(16).slice(2)));
+
+/* ---------- Toast ---------- */
+let toastTimer = null;
+function toast(msg, ms=2600){
+  const el = $("#toast");
+  if (!el) return;
+  el.textContent = String(msg ?? "");
+  el.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=> el.classList.add("hidden"), ms);
+}
+
+/* ---------- Storage keys (V10) ---------- */
+const LS = {
+  settings: "cp_settings_v10",
+  daily:    "cp_daily_v10",
+  progress: "cp_progress_v10",
+  journal:  "cp_journal_v10",
+  state:    "cp_state_v10"
+};
+// migración desde v9/v8/v7 si existen
+const LS_V9 = {
+  settings: "cp_settings_v9",
+  daily:    "cp_daily_v9",
+  progress: "cp_progress_v9",
+  journal:  "cp_journal_v9",
+  state:    "cp_state_v9"
+};
+const LS_V8 = {
+  settings: "cp_settings_v8",
+  daily:    "cp_daily_v8",
+  progress: "cp_progress_v8",
+  journal:  "cp_journal_v8",
+  state:    "cp_state_v8"
+};
+const LS_V7 = {
+  settings: "cp_settings_v7",
+  daily:    "cp_daily_v7",
+  progress: "cp_progress_v7",
+  journal:  "cp_journal_v7",
+  state:    "cp_state_v7"
+};
+
+function loadJSON(key, fallback){
+  try { return JSON.parse(localStorage.getItem(key) || "null") ?? fallback; }
+  catch { return fallback; }
+}
+function saveJSON(key, val){
+  localStorage.setItem(key, JSON.stringify(val));
+}
+
+/* ---------- Defaults ---------- */
+const DEFAULT_SETTINGS = {
+  sex: null,
+  avgCalories: null,
+  reminderHour: "21:30"
+};
+const DEFAULT_DAILY = {};
+const DEFAULT_PROGRESS = [];
+const DEFAULT_JOURNAL = [];
+const DEFAULT_STATE = {
+  lastRoute: "hoy",
+  lastErrorAt: null,
+  lastErrorMsg: null,
+  lastErrorWhere: null
+};
+
+/* ---------- Load / migrate ---------- */
+let settings = loadJSON(LS.settings, null);
+let daily    = loadJSON(LS.daily, null);
+let progress = loadJSON(LS.progress, null);
+let journal  = loadJSON(LS.journal, null);
+let state    = loadJSON(LS.state, null);
+
+function avgBySex(sex){
+  if (sex === "hombre") return 2500;
+  if (sex === "mujer") return 2000;
+  return null;
+}
+
+function migrateIfNeeded(){
+  if (settings || daily || progress || journal || state) return;
+
+  const candidates = [LS_V9, LS_V8, LS_V7];
+  for (const C of candidates){
+    const s = loadJSON(C.settings, null);
+    const d = loadJSON(C.daily, null);
+    const p = loadJSON(C.progress, null);
+    const j = loadJSON(C.journal, null);
+    const st= loadJSON(C.state, null);
+    if (s || d || p || j || st){
+      settings = s; daily = d; progress = p; journal = j; state = st;
+      return;
+    }
+  }
+}
+migrateIfNeeded();
+
+settings = { ...DEFAULT_SETTINGS, ...(settings||{}) };
+daily    = (daily && typeof daily === "object") ? daily : { ...DEFAULT_DAILY };
+progress = Array.isArray(progress) ? progress : [...DEFAULT_PROGRESS];
+journal  = Array.isArray(journal) ? journal : [...DEFAULT_JOURNAL];
+state    = { ...DEFAULT_STATE, ...(state||{}) };
+
+function persistAll(){
+  saveJSON(LS.settings, settings);
+  saveJSON(LS.daily, daily);
+  saveJSON(LS.progress, progress);
+  saveJSON(LS.journal, journal);
+  saveJSON(LS.state, state);
+}
+
+/* ======================================================
+   INDEXEDDB para fotos (solo 2: inicial y actual)
+   ====================================================== */
+const PHOTO_DB_NAME = "cp_photos_v10";
+const PHOTO_STORE = "photos";
+const PHOTO_KEYS = {
+  initial: "progress_photo_initial",
+  current: "progress_photo_current"
+};
+
+function idbOpen(){
+  return new Promise((resolve, reject)=>{
+    const req = indexedDB.open(PHOTO_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(PHOTO_STORE)) {
+        db.createObjectStore(PHOTO_STORE, { keyPath: "key" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPutPhoto(key, blob, meta){
+  const db = await idbOpen();
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction(PHOTO_STORE, "readwrite");
+    tx.objectStore(PHOTO_STORE).put({ key, blob, meta });
+    tx.oncomplete = ()=>{ db.close(); resolve(true); };
+    tx.onerror = ()=>{ const e = tx.error; db.close(); reject(e); };
+  });
+}
+
+async function idbGetPhoto(key){
+  const db = await idbOpen();
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction(PHOTO_STORE, "readonly");
+    const req = tx.objectStore(PHOTO_STORE).get(key);
+    req.onsuccess = ()=>{ const r = req.result || null; db.close(); resolve(r); };
+    req.onerror = ()=>{ const e = req.error; db.close(); reject(e); };
+  });
+}
+
+async function idbDeletePhoto(key){
+  const db = await idbOpen();
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction(PHOTO_STORE, "readwrite");
+    tx.objectStore(PHOTO_STORE).delete(key);
+    tx.oncomplete = ()=>{ db.close(); resolve(true); };
+    tx.onerror = ()=>{ const e = tx.error; db.close(); reject(e); };
+  });
+}
+
+async function idbClearAllPhotos(){
+  return new Promise((resolve)=>{
+    const req = indexedDB.deleteDatabase(PHOTO_DB_NAME);
+    req.onsuccess = ()=> resolve(true);
+    req.onerror = ()=> resolve(false);
+    req.onblocked = ()=> resolve(false);
+  });
+}
+
+// compresión de imagen (muy importante para estabilidad)
+async function compressImageToBlob(file, maxW=1280, quality=0.78){
+  const img = await new Promise((resolve, reject)=>{
+    const url = URL.createObjectURL(file);
+    const i = new Image();
+    i.onload = ()=>{ URL.revokeObjectURL(url); resolve(i); };
+    i.onerror = (e)=>{ URL.revokeObjectURL(url); reject(e); };
+    i.src = url;
+  });
+
+  const scale = Math.min(1, maxW / img.width);
+  const w = Math.round(img.width * scale);
+  const h = Math.round(img.height * scale);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d", { alpha: false });
+  ctx.drawImage(img, 0, 0, w, h);
+
+  const blob = await new Promise((resolve)=>{
+    canvas.toBlob((b)=> resolve(b), "image/jpeg", quality);
+  });
+
+  return blob;
+}
+
+function blobToObjectURL(blob){
+  if (!blob) return null;
+  return URL.createObjectURL(blob);
+}
+
+/* ======================================================
+   REPARACIÓN FUERTE (anti-cuelgues)
+   ====================================================== */
+function repairData({silent=false} = {}){
+  let fixed = false;
+
+  if (settings.sex && !settings.avgCalories) { settings.avgCalories = avgBySex(settings.sex); fixed = true; }
+  if (!settings.reminderHour) { settings.reminderHour = "21:30"; fixed = true; }
+
+  if (!Array.isArray(progress)) { progress = []; fixed = true; }
+  const before = progress.length;
+  progress = progress
+    .map(p => {
+      if (!p || typeof p !== "object") return null;
+      const d = safeDate(p.date);
+      if (!d) return null;
+      return { date: d, weight: coerceNumOrNull(p.weight), waist: coerceNumOrNull(p.waist) };
+    })
+    .filter(Boolean)
+    .sort((a,b)=>safeStr(a.date).localeCompare(safeStr(b.date)));
+  if (progress.length !== before) fixed = true;
+
+  if (!daily || typeof daily !== "object") { daily = {}; fixed = true; }
+  for (const k of Object.keys(daily)){
+    if (!isValidDateStr(k) || !daily[k] || typeof daily[k] !== "object"){
+      delete daily[k]; fixed = true; continue;
+    }
+    const d = daily[k];
+    if (d.consumed != null) d.consumed = toInt(d.consumed);
+    if (d.activeBurned != null) d.activeBurned = toInt(d.activeBurned);
+    if (d.complied != null) d.complied = !!d.complied;
+    if (typeof d.notes !== "string") d.notes = safeStr(d.notes);
+  }
+
+  if (!Array.isArray(journal)) { journal = []; fixed = true; }
+  journal = journal
+    .filter(e => e && typeof e.id === "string")
+    .map(e => ({
+      id: e.id,
+      date: isValidDateStr(e.date) ? e.date : todayStr(),
+      title: (typeof e.title === "string" ? e.title : ""),
+      content: (typeof e.content === "string" ? e.content : ""),
+      createdAt: Number.isFinite(Number(e.createdAt)) ? Number(e.createdAt) : Date.now()
+    }));
+
+  if (!state || typeof state !== "object") { state = { ...DEFAULT_STATE }; fixed = true; }
+
+  if (fixed) persistAll();
+  if (!silent) toast(fixed ? "Datos reparados ✅" : "Datos OK ✅");
+  return fixed;
+}
+
+/* ---------- Errors ---------- */
+function recordError(err, where){
+  const msg = (err?.message || safeStr(err)).slice(0, 500);
+  state.lastErrorAt = Date.now();
+  state.lastErrorMsg = msg;
+  state.lastErrorWhere = where || "desconocido";
+  persistAll();
+  console.error("ERROR:", where, err);
+}
+function clearLastError(){
+  state.lastErrorAt = null;
+  state.lastErrorMsg = null;
+  state.lastErrorWhere = null;
+  persistAll();
+}
+
+/* ---------- Router ---------- */
+const TABS = [
+  { id: "hoy",      label: "Hoy",      icon: "☀️" },
+  { id: "progreso", label: "Progreso", icon: "📈" },
+  { id: "diario",   label: "Diario",   icon: "📓" },
+  { id: "ajustes",  label: "Ajustes",  icon: "⚙️" },
+];
+function getRoute(){
+  const hash = (location.hash || "#hoy").slice(1);
+  return TABS.some(t => t.id === hash) ? hash : "hoy";
+}
+function setRoute(r){ location.hash = "#" + r; }
+
+/* ---------- UI helpers ---------- */
+function card(inner){
+  return `<div class="bg-white/80 backdrop-blur rounded-2xl shadow-sm border border-slate-200 p-4">${inner}</div>`;
+}
+function pill(text, tone="slate"){
+  const map = {
+    green: "bg-emerald-50 text-emerald-800 border-emerald-200",
+    red:   "bg-rose-50 text-rose-800 border-rose-200",
+    amber: "bg-amber-50 text-amber-800 border-amber-200",
+    slate: "bg-slate-50 text-slate-800 border-slate-200"
+  };
+  return `<span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs border ${map[tone]||map.slate}">${esc(text)}</span>`;
+}
+function topTabs(route){
+  return `
+    <div class="sticky top-0 z-20 bg-slate-50/95 backdrop-blur border-b border-slate-200">
+      <div class="max-w-xl mx-auto px-4 py-2">
+        <div class="grid grid-cols-4 gap-2">
+          ${TABS.map(t => `
+            <a href="#${t.id}" class="text-center px-2 py-2 rounded-xl text-sm font-medium border
+              ${t.id===route ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"}">
+              ${esc(t.label)}
+            </a>
+          `).join("")}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/* ---------- Reminder banner ---------- */
+function renderReminderBanner(){
+  const t = todayStr();
+  const hasToday = daily[t]?.consumed != null;
+  const needSetup = !settings.sex || !settings.avgCalories;
+  const hour = settings.reminderHour || "21:30";
+
+  if (needSetup) {
+    return `
+      <div class="mb-3 ${card(`
+        <div class="flex items-start gap-3">
+          <div class="text-xl">✨</div>
+          <div class="flex-1">
+            <div class="font-semibold">Configura tu referencia diaria</div>
+            <div class="text-sm text-slate-600 mt-1">Elige hombre/mujer para calcular tu resultado.</div>
+            <a class="mt-3 inline-block px-3 py-2 rounded-xl bg-slate-900 text-white text-sm" href="#ajustes">Ir a ajustes</a>
+          </div>
+        </div>
+      `)}</div>
+    `;
+  }
+
+  if (!hasToday) {
+    return `
+      <div class="mb-3 ${card(`
+        <div class="flex items-start gap-3">
+          <div class="text-xl">⏰</div>
+          <div class="flex-1">
+            <div class="font-semibold">Recordatorio</div>
+            <div class="text-sm text-slate-600 mt-1">
+              Hoy aún no registraste el total. Sugerencia: hazlo sobre las <b>${esc(hour)}</b>.
+            </div>
+          </div>
+        </div>
+      `)}</div>
+    `;
+  }
+  return "";
+}
+
+/* ---------- Balance ----------
+   Balance = (Referencia base + Activas del reloj) - Consumidas (MyFitnessPal)
+   >0 déficit (verde) / <0 superávit (rojo)
+*/
+function computeBalance(dateStr){
+  const ref = settings.avgCalories ?? null;
+  const consumed = daily[dateStr]?.consumed ?? null;
+  const active = daily[dateStr]?.activeBurned ?? 0;
+  if (!ref || consumed == null) return null;
+  return (ref + active) - consumed;
+}
+function targetFor(dateStr){
+  const ref = settings.avgCalories ?? null;
+  if (!ref) return null;
+  const active = daily[dateStr]?.activeBurned ?? 0;
+  return ref + active;
+}
+
+/* ---------- Canvas safe helpers ---------- */
+function fitCanvasToElement(canvas){
+  const rect = canvas.getBoundingClientRect();
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  if (!rect.width || !rect.height) return null;
+  const w = Math.floor(rect.width * dpr);
+  const h = Math.floor(rect.height * dpr);
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
+  return { w, h, dpr };
+}
+function drawCanvasFallback(canvas, message){
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0,0,w,h);
+  ctx.fillStyle="#fff"; ctx.fillRect(0,0,w,h);
+  ctx.fillStyle="rgba(15,23,42,0.75)";
+  ctx.font = `${Math.round(13*(window.devicePixelRatio||1))}px system-ui`;
+  ctx.fillText(String(message ?? ""), 20*(window.devicePixelRatio||1), Math.max(40, h/2));
+}
+
+/* ---------- Chart 14 días (HOY) ---------- */
+function lastNDates(n){
+  const out = [];
+  const now = new Date();
+  for (let i=n-1;i>=0;i--){
+    const d = new Date(now);
+    d.setDate(now.getDate()-i);
+    out.push(fmtDate(d));
+  }
+  return out;
+}
+
+function drawChart14Safe(){
+  const c = $("#chart14");
+  if (!c) return;
+
+  try{
+    repairData({silent:true});
+
+    const fit = fitCanvasToElement(c);
+    if (!fit) return;
+
+    const ctx = c.getContext("2d");
+    const w = c.width, h = c.height;
+
+    ctx.clearRect(0,0,w,h);
+    ctx.fillStyle="#fff"; ctx.fillRect(0,0,w,h);
+
+    const dates = lastNDates(14);
+    const consumedVals = dates.map(d => daily[d]?.consumed ?? null);
+    const ref = settings.avgCalories;
+    const targets = dates.map(d => {
+      if (!ref) return null;
+      const active = daily[d]?.activeBurned ?? 0;
+      return ref + active;
+    });
+
+    const valid = [...consumedVals, ...targets].filter(v => v != null);
+    const minY = Math.min(...(valid.length ? valid : [0]));
+    const maxY = Math.max(...(valid.length ? valid : [3000]));
+
+    const pad = 26 * fit.dpr;
+    const yMin = Math.floor((minY - 100) / 100) * 100;
+    const yMax = Math.ceil((maxY + 100) / 100) * 100;
+    const xStep = (w - pad*2) / (dates.length - 1);
+    const yScale = (h - pad*2) / (yMax - yMin || 1);
+
+    ctx.strokeStyle="rgba(15,23,42,0.10)";
+    ctx.lineWidth=1*fit.dpr;
+    for (let i=0;i<=4;i++){
+      const y = pad + i*(h - pad*2)/4;
+      ctx.beginPath(); ctx.moveTo(pad,y); ctx.lineTo(w-pad,y); ctx.stroke();
+    }
+
+    // targets (dashed)
+    if (ref){
+      const pts = dates.map((d,i)=>{
+        const v = targets[i];
+        const x = pad + i*xStep;
+        const y = h - pad - (v - yMin) * yScale;
+        return {x,y};
+      });
+      ctx.strokeStyle="rgba(15,23,42,0.30)";
+      ctx.setLineDash([6*fit.dpr,4*fit.dpr]);
+      ctx.beginPath();
+      pts.forEach((p,idx)=> idx?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const points = dates.map((d,i)=>{
+      const v = consumedVals[i];
+      if (v == null) return null;
+      const x = pad + i*xStep;
+      const y = h - pad - (v - yMin) * yScale;
+      return {x,y,v};
+    }).filter(Boolean);
+
+    ctx.fillStyle="rgba(15,23,42,0.75)";
+    ctx.font = `${Math.round(12*fit.dpr)}px system-ui`;
+
+    if (points.length < 2){
+      ctx.fillText("Registra al menos 2 días para ver la línea.", pad, h/2);
+      ctx.fillStyle="rgba(15,23,42,0.55)";
+      ctx.font = `${Math.round(10*fit.dpr)}px system-ui`;
+      for (let i=0;i<dates.length;i+=3){
+        ctx.fillText(fmtShort(dates[i]), pad + i*xStep - 10*fit.dpr, h - 8*fit.dpr);
+      }
+      return;
+    }
+
+    ctx.strokeStyle="rgba(15,23,42,0.85)";
+    ctx.lineWidth=2*fit.dpr;
+    ctx.beginPath();
+    points.forEach((p,idx)=> idx?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+    ctx.stroke();
+
+    ctx.fillStyle="rgba(15,23,42,0.90)";
+    points.forEach(p=>{ ctx.beginPath(); ctx.arc(p.x,p.y,3.2*fit.dpr,0,Math.PI*2); ctx.fill(); });
+
+    ctx.fillStyle="rgba(15,23,42,0.55)";
+    ctx.font = `${Math.round(10*fit.dpr)}px system-ui`;
+    for (let i=0;i<dates.length;i+=3){
+      ctx.fillText(fmtShort(dates[i]), pad + i*xStep - 10*fit.dpr, h - 8*fit.dpr);
+    }
+  } catch(err){
+    recordError(err, "drawChart14");
+    try{
+      const fit = fitCanvasToElement(c);
+      if (fit) drawCanvasFallback(c, "No se pudo dibujar. Pulsa Reparar.");
+    }catch{}
+  }
+}
+
+/* ---------- Chart progreso (SAFE) ---------- */
+function drawProgressChartSafe(){
+  const c = $("#chartProg");
+  if (!c) return;
+
+  try{
+    repairData({silent:true});
+
+    const fit = fitCanvasToElement(c);
+    if (!fit) return;
+
+    const ctx = c.getContext("2d");
+    const w = c.width, h = c.height;
+
+    ctx.clearRect(0,0,w,h);
+    ctx.fillStyle="#fff"; ctx.fillRect(0,0,w,h);
+
+    const sorted = [...progress].sort((a,b)=>safeStr(a.date).localeCompare(safeStr(b.date)));
+    const pad = 32 * fit.dpr;
+
+    const weights = sorted.map(e=>Number(e.weight));
+    const waists  = sorted.map(e=>Number(e.waist));
+    const all = [...weights, ...waists].filter(Number.isFinite);
+
+    ctx.fillStyle="rgba(15,23,42,0.75)";
+    ctx.font = `${Math.round(12*fit.dpr)}px system-ui`;
+
+    if (sorted.length < 2 || !all.length){
+      ctx.fillText("Pulsa “Probar funcionamiento visual” o añade 2 registros.", pad, h/2);
+      return;
+    }
+
+    const xStep = (w - pad*2) / (sorted.length - 1);
+    const yMin = Math.min(...all) - 1;
+    const yMax = Math.max(...all) + 1;
+    const yScale = (h - pad*2) / (yMax - yMin || 1);
+
+    ctx.strokeStyle="rgba(15,23,42,0.10)";
+    ctx.lineWidth=1*fit.dpr;
+    for (let i=0;i<=4;i++){
+      const y = pad + i*(h - pad*2)/4;
+      ctx.beginPath(); ctx.moveTo(pad,y); ctx.lineTo(w-pad,y); ctx.stroke();
+    }
+
+    const drawLine = (vals, stroke) => {
+      const pts = vals.map((v,i)=>{
+        if (!Number.isFinite(v)) return null;
+        const x = pad + i*xStep;
+        const y = h - pad - (v - yMin) * yScale;
+        return {x,y};
+      }).filter(Boolean);
+      if (pts.length < 2) return;
+
+      ctx.strokeStyle=stroke;
+      ctx.lineWidth=2*fit.dpr;
+      ctx.beginPath();
+      pts.forEach((p,idx)=> idx?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+      ctx.stroke();
+
+      ctx.fillStyle=stroke;
+      pts.forEach(p=>{ ctx.beginPath(); ctx.arc(p.x,p.y,3.3*fit.dpr,0,Math.PI*2); ctx.fill(); });
+    };
+
+    drawLine(weights, "rgba(15,23,42,0.90)");
+    drawLine(waists,  "rgba(15,23,42,0.45)");
+
+    ctx.fillStyle="rgba(15,23,42,0.55)";
+    ctx.font = `${Math.round(10*fit.dpr)}px system-ui`;
+    const step = sorted.length <= 6 ? 1 : 2;
+    for (let i=0;i<sorted.length;i+=step){
+      ctx.fillText(fmtShort(sorted[i].date), pad + i*xStep - 10*fit.dpr, h - 8*fit.dpr);
+    }
+
+    ctx.fillStyle="rgba(15,23,42,0.80)";
+    ctx.font = `${Math.round(12*fit.dpr)}px system-ui`;
+    ctx.fillText("Peso (oscuro) · Cintura (claro)", pad, 18*fit.dpr);
+  } catch(err){
+    recordError(err, "drawProgressChart");
+    try{
+      const fit = fitCanvasToElement(c);
+      if (fit) drawCanvasFallback(c, "No se pudo dibujar. Pulsa Reparar.");
+    }catch{}
+  }
+}
+
+/* ======================================================
+   FOTOS UI (Inicial vs Actual) — solo 2 fotos
+   ====================================================== */
+let photoUrls = { initial: null, current: null }; // object URLs (revocables)
+
+function revokePhotoUrls(){
+  if (photoUrls.initial) { URL.revokeObjectURL(photoUrls.initial); photoUrls.initial = null; }
+  if (photoUrls.current) { URL.revokeObjectURL(photoUrls.current); photoUrls.current = null; }
+}
+
+async function loadPhotoPreviews(){
+  revokePhotoUrls();
+
+  let initial = null, current = null;
+  try { initial = await idbGetPhoto(PHOTO_KEYS.initial); } catch {}
+  try { current = await idbGetPhoto(PHOTO_KEYS.current); } catch {}
+
+  photoUrls.initial = initial?.blob ? blobToObjectURL(initial.blob) : null;
+  photoUrls.current = current?.blob ? blobToObjectURL(current.blob) : null;
+
+  return {
+    initialMeta: initial?.meta || null,
+    currentMeta: current?.meta || null
+  };
+}
+
+function setImg(el, url){
+  if (!el) return;
+  if (url){
+    el.src = url;
+    el.classList.remove("hidden");
+  } else {
+    el.removeAttribute("src");
+    el.classList.add("hidden");
+  }
+}
+
+function openPhotoModal(which){
+  const modal = $("#photoModal");
+  const img = $("#photoModalImg");
+  const title = $("#photoModalTitle");
+  const date = $("#photoModalDate");
+  if (!modal || !img) return;
+
+  const url = which==="initial" ? photoUrls.initial : photoUrls.current;
+  if (!url) return;
+
+  img.src = url;
+  title.textContent = which==="initial" ? "Foto inicial" : "Foto actual";
+  const metaDate = $("#"+(which==="initial"?"photoInitialDate":"photoCurrentDate"))?.textContent || "";
+  date.textContent = metaDate;
+
+  modal.classList.remove("hidden");
+}
+
+async function handlePickPhoto(which, file){
+  if (!file) return;
+  if (!file.type?.startsWith("image/")) return alert("Selecciona una imagen válida.");
+
+  try{
+    toast("Procesando foto…");
+    const blob = await compressImageToBlob(file, 1280, 0.78);
+
+    // reglas:
+    // - inicial: si existe, NO se pisa (a menos que uses el botón de reset inicial)
+    // - actual: siempre reemplaza
+    if (which === "initial"){
+      const existing = await idbGetPhoto(PHOTO_KEYS.initial);
+      if (existing?.blob){
+        toast("Ya existe foto inicial. Usa “Reset inicial” si quieres cambiarla.");
+        return;
+      }
+    }
+
+    const meta = { date: todayStr(), size: blob?.size || 0, type: blob?.type || "image/jpeg" };
+    await idbPutPhoto(which==="initial" ? PHOTO_KEYS.initial : PHOTO_KEYS.current, blob, meta);
+
+    toast(which==="initial" ? "Foto inicial guardada ✅" : "Foto actual actualizada ✅");
+    render(); // refresca vista y recarga previews
+  } catch(err){
+    recordError(err, "Fotos: guardar");
+    alert("No se pudo guardar la foto. Pulsa Reparar si vuelve a ocurrir.");
+  }
+}
+
+async function resetInitialPhoto(){
+  if (!confirm("¿Seguro? Esto borrará SOLO la foto inicial.")) return;
+  try{
+    await idbDeletePhoto(PHOTO_KEYS.initial);
+    toast("Foto inicial borrada ✅");
+    render();
+  }catch{
+    alert("No se pudo borrar. Intenta de nuevo.");
+  }
+}
+
+async function resetCurrentPhoto(){
+  if (!confirm("¿Seguro? Esto borrará SOLO la foto actual.")) return;
+  try{
+    await idbDeletePhoto(PHOTO_KEYS.current);
+    toast("Foto actual borrada ✅");
+    render();
+  }catch{
+    alert("No se pudo borrar. Intenta de nuevo.");
+  }
+}
+
+/* ---------- Demo Visual (Progreso) ---------- */
+function addVisualDemo(){
+  const base = new Date();
+  let w = 90;
+  let waist = 105;
+
+  const items = [];
+  for (let i=0;i<3;i++){
+    const d = new Date(base);
+    d.setDate(base.getDate() + i*14);
+    w = Math.round((w - (0.9 + Math.random()*0.6)) * 10) / 10;
+    waist = Math.round(waist - (1.0 + Math.random()*1.2));
+    items.push({ date: fmtDate(d), weight: w, waist });
+  }
+
+  const map = new Map(progress.map(p => [p.date, p]));
+  items.forEach(it => map.set(it.date, it));
+  progress = Array.from(map.values()).sort((a,b)=>a.date.localeCompare(b.date));
+
+  repairData({silent:true});
+  persistAll();
+}
+
+/* ---------- Export/Import ---------- */
+function exportAll(){
+  const payload = {
+    version: 10,
+    exportedAt: new Date().toISOString(),
+    settings, daily, progress, journal
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {type:"application/json"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `control-peso-backup-${todayStr()}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function importAll(e){
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const text = await file.text();
+  let data;
+  try { data = JSON.parse(text); } catch { alert("JSON inválido."); return; }
+  if (!confirm("Esto reemplazará tus datos actuales (en este dispositivo). ¿Continuar?")) return;
+
+  settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
+  daily = data.daily || {...DEFAULT_DAILY};
+  progress = data.progress || [...DEFAULT_PROGRESS];
+  journal = data.journal || [...DEFAULT_JOURNAL];
+  state = { ...DEFAULT_STATE };
+
+  repairData({silent:true});
+  persistAll();
+  setRoute("hoy");
+  render();
+}
+
+/* ---------- Reset TOTAL (borra TODO) ---------- */
+async function resetAllAbsolutely(){
+  if (!confirm("RESET TOTAL: esto borrará TODO (datos + fotos) en este dispositivo. ¿Continuar?")) return;
+  if (!confirm("Última confirmación: ¿seguro al 100%?")) return;
+
+  // 1) Borra LocalStorage (solo nuestras claves, y también antiguas por si quedan)
+  const keysToRemove = [
+    ...Object.values(LS), ...Object.values(LS_V9), ...Object.values(LS_V8), ...Object.values(LS_V7)
+  ];
+  keysToRemove.forEach(k => { try{ localStorage.removeItem(k); }catch{} });
+
+  // 2) Borra IndexedDB de fotos
+  await idbClearAllPhotos();
+
+  // 3) Reset variables en memoria
+  settings = { ...DEFAULT_SETTINGS };
+  daily = { ...DEFAULT_DAILY };
+  progress = [ ...DEFAULT_PROGRESS ];
+  journal = [ ...DEFAULT_JOURNAL ];
+  state = { ...DEFAULT_STATE };
+
+  // 4) Persist limpio
+  persistAll();
+  revokePhotoUrls();
+  toast("Reiniciado por completo ✅");
+  setRoute("hoy");
+  render();
+}
+
+/* ======================================================
+   SCREENS
+   ====================================================== */
+function renderHoy(){
+  const t = todayStr();
+  const entry = daily[t] || {};
+  const ref = settings.avgCalories;
+  const result = computeBalance(t);
+  const target = targetFor(t);
+
+  let badge = pill("Configura ajustes", "amber");
+  let msg = "Configura hombre/mujer para ver tu resultado.";
+
+  if (settings.sex && ref) {
+    if (entry.consumed == null) {
+      badge = pill("Falta el total de hoy", "amber");
+      msg = "Mete el total de MyFitnessPal y las calorías ACTIVAS del reloj.";
+    } else {
+      if (result > 0) { badge = pill(`Déficit: ${result} kcal`, "green"); msg = "¡Bien hecho! Estás en déficit 💪"; }
+      else if (result < 0) { badge = pill(`Superávit: ${Math.abs(result)} kcal`, "red"); msg = "Hoy estás en superávit. Yo sé que puedes hacerlo mejor. ¡Ánimo! 🙌"; }
+      else { badge = pill("Balance 0", "slate"); msg = "Buen control 💥"; }
+    }
+  }
+
+  return `
+    <div class="space-y-3">
+      ${card(`
+        <div class="flex items-center justify-between">
+          <div>
+            <div class="text-sm text-slate-600">Hoy</div>
+            <div class="text-lg font-semibold">${esc(t)}</div>
+          </div>
+          <div>${badge}</div>
+        </div>
+
+        <div class="mt-3 text-sm text-slate-700">${esc(msg)}</div>
+
+        <div class="mt-4 grid grid-cols-1 gap-3">
+          <div class="rounded-2xl border border-slate-200 p-3 bg-slate-50">
+            <div class="text-sm text-slate-600">Referencia base (reposo)</div>
+            <div class="mt-1 flex items-center justify-between">
+              <div class="font-semibold">${settings.sex ? esc(settings.sex) : "—"}</div>
+              <div class="text-sm">${ref ? `<span class="font-semibold">${ref}</span> kcal` : "—"}</div>
+            </div>
+            <div class="text-xs text-slate-500 mt-2">
+              Del reloj usa <b>calorías ACTIVAS</b> (no “totales”).
+            </div>
+          </div>
+
+          <div class="rounded-2xl border border-slate-200 p-3 bg-white">
+            <div class="text-sm text-slate-600">Registro final del día</div>
+            <div class="text-xs text-slate-500 mt-1">Fórmula: <b>(Referencia + Activas) − Consumidas</b></div>
+
+            <div class="mt-3 grid grid-cols-1 gap-2">
+              <input id="inConsumed" inputmode="numeric"
+                placeholder="Total MyFitnessPal (kcal) ej: 1850"
+                value="${entry.consumed ?? ""}"
+                class="w-full px-3 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/20"/>
+
+              <div class="flex gap-2">
+                <input id="inActiveBurned" inputmode="numeric"
+                  placeholder="Calorías ACTIVAS (reloj) ej: 400"
+                  value="${entry.activeBurned ?? ""}"
+                  class="flex-1 px-3 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/20"/>
+                <button id="btnSaveToday" class="px-4 py-3 rounded-xl bg-slate-900 text-white font-medium">Guardar</button>
+              </div>
+            </div>
+
+            <div class="mt-3 grid grid-cols-3 gap-2 text-sm">
+              <div class="rounded-2xl border border-slate-200 p-3 bg-slate-50">
+                <div class="text-xs text-slate-600">Objetivo (ref+act)</div>
+                <div class="font-semibold">${target != null ? `${target} kcal` : "—"}</div>
+              </div>
+              <div class="rounded-2xl border border-slate-200 p-3 bg-white">
+                <div class="text-xs text-slate-600">Consumidas</div>
+                <div class="font-semibold">${entry.consumed != null ? `${entry.consumed} kcal` : "—"}</div>
+              </div>
+              <div class="rounded-2xl border border-slate-200 p-3 bg-white">
+                <div class="text-xs text-slate-600">Activas</div>
+                <div class="font-semibold">${entry.activeBurned != null ? `${entry.activeBurned} kcal` : "—"}</div>
+              </div>
+            </div>
+
+            <div class="mt-3 flex items-center gap-2">
+              <div class="text-sm text-slate-600">¿Cumplí hoy?</div>
+              <button id="btnCompliedYes" class="px-3 py-2 rounded-xl border ${entry.complied===true ? "bg-emerald-50 border-emerald-200" : "border-slate-200 hover:bg-slate-50"} text-sm">✅ Sí</button>
+              <button id="btnCompliedNo" class="px-3 py-2 rounded-xl border ${entry.complied===false ? "bg-rose-50 border-rose-200" : "border-slate-200 hover:bg-slate-50"} text-sm">❌ No</button>
+            </div>
+
+            <div class="mt-3">
+              <textarea id="inNotes" rows="2"
+                placeholder="Nota rápida (opcional): antojos, ansiedad, comer fuera…"
+                class="w-full px-3 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/20">${esc(entry.notes || "")}</textarea>
+            </div>
+          </div>
+        </div>
+      `)}
+
+      ${card(`
+        <div class="font-semibold">Últimos 14 días</div>
+        <div class="text-sm text-slate-600 mt-1">Consumidas (sólida) vs (ref+act) (discontinua).</div>
+        <div class="mt-3">
+          <canvas id="chart14" class="w-full h-40 rounded-2xl border border-slate-200 bg-white"></canvas>
+        </div>
+      `)}
+    </div>
+  `;
+}
+
+async function renderProgresoAsync(){
+  repairData({silent:true});
+  const safeList = Array.isArray(progress) ? progress : [];
+
+  const { initialMeta, currentMeta } = await loadPhotoPreviews();
+  const initialDate = initialMeta?.date ? `Inicial (${initialMeta.date})` : "Inicial (sin foto)";
+  const currentDate = currentMeta?.date ? `Actual (${currentMeta.date})` : "Actual (sin foto)";
+
+  return `
+    <div class="space-y-3">
+      ${state.lastErrorMsg ? card(`
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <div class="font-semibold text-rose-800">Se detectó un error</div>
+            <div class="text-sm text-slate-700 mt-1">${esc(state.lastErrorMsg)}</div>
+            <div class="text-xs text-slate-500 mt-2">Origen: ${esc(state.lastErrorWhere || "desconocido")}</div>
+          </div>
+          <button id="btnClearErr" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-sm">Ocultar</button>
+        </div>
+        <div class="mt-3 flex gap-2">
+          <button id="btnRepairNow" class="flex-1 px-4 py-3 rounded-xl bg-slate-900 text-white font-medium">Reparar y reintentar</button>
+          <button id="btnResetProgOnly" class="flex-1 px-4 py-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 font-medium">Reset Progreso</button>
+        </div>
+      `) : ""}
+
+      ${card(`
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <div class="font-semibold text-lg">Progreso</div>
+            <div class="text-sm text-slate-600 mt-1">Ideal: cada 2 semanas (peso, cintura y foto).</div>
+          </div>
+          ${safeList.length ? pill(`${safeList.length} registros`, "slate") : pill("Empieza", "amber")}
+        </div>
+
+        <button type="button" id="btnDemoVisual"
+          class="mt-3 w-full px-4 py-3 rounded-xl bg-slate-900 text-white font-medium">
+          Probar funcionamiento visual
+        </button>
+
+        <form id="formProgress" class="mt-4 grid grid-cols-1 gap-3">
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="text-sm text-slate-600">Peso (kg)</label>
+              <input id="inWeight" inputmode="decimal" placeholder="Ej: 82.4"
+                class="mt-1 w-full px-3 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/20"/>
+            </div>
+            <div>
+              <label class="text-sm text-slate-600">Cintura (cm)</label>
+              <input id="inWaist" inputmode="decimal" placeholder="Ej: 96"
+                class="mt-1 w-full px-3 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/20"/>
+            </div>
+          </div>
+
+          <button class="px-4 py-3 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 font-medium">
+            Guardar registro (hoy)
+          </button>
+        </form>
+      `)}
+
+      ${card(`
+        <div class="font-semibold">Fotos (Inicial vs Actual)</div>
+        <div class="text-sm text-slate-600 mt-1">
+          Máximo 2 fotos: la inicial se mantiene y la actual se reemplaza para que no pese.
+        </div>
+
+        <div class="mt-4 grid grid-cols-2 gap-2">
+          <div class="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+            <div class="p-2 text-xs text-slate-600" id="photoInitialDate">${esc(initialDate)}</div>
+            <div class="aspect-[3/4] bg-slate-50 flex items-center justify-center">
+              <img id="imgInitial" class="hidden w-full h-full object-cover" alt="Foto inicial"/>
+              <div id="phInitialEmpty" class="${photoUrls.initial ? "hidden" : ""} text-sm text-slate-500">Sin foto</div>
+            </div>
+            <div class="p-2 flex gap-2">
+              <label class="flex-1 text-center px-3 py-2 rounded-xl bg-slate-900 text-white text-sm font-medium cursor-pointer">
+                Guardar inicial
+                <input id="pickInitial" type="file" accept="image/*" capture="environment" class="hidden"/>
+              </label>
+              <button type="button" id="btnResetInitial" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-sm">Reset</button>
+            </div>
+            <div class="px-2 pb-2">
+              <button type="button" id="btnViewInitial" class="w-full px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-sm ${photoUrls.initial ? "" : "opacity-50 pointer-events-none"}">
+                Ver grande
+              </button>
+            </div>
+          </div>
+
+          <div class="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+            <div class="p-2 text-xs text-slate-600" id="photoCurrentDate">${esc(currentDate)}</div>
+            <div class="aspect-[3/4] bg-slate-50 flex items-center justify-center">
+              <img id="imgCurrent" class="hidden w-full h-full object-cover" alt="Foto actual"/>
+              <div id="phCurrentEmpty" class="${photoUrls.current ? "hidden" : ""} text-sm text-slate-500">Sin foto</div>
+            </div>
+            <div class="p-2 flex gap-2">
+              <label class="flex-1 text-center px-3 py-2 rounded-xl bg-slate-900 text-white text-sm font-medium cursor-pointer">
+                Guardar actual
+                <input id="pickCurrent" type="file" accept="image/*" capture="environment" class="hidden"/>
+              </label>
+              <button type="button" id="btnResetCurrent" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-sm">Reset</button>
+            </div>
+            <div class="px-2 pb-2">
+              <button type="button" id="btnViewCurrent" class="w-full px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-sm ${photoUrls.current ? "" : "opacity-50 pointer-events-none"}">
+                Ver grande
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="mt-3 text-sm text-slate-700">
+          Comparación siempre disponible: <b>Inicial</b> vs <b>Actual</b>.
+        </div>
+      `)}
+
+      ${card(`
+        <div class="font-semibold">Gráfica (peso y cintura)</div>
+        <div class="text-sm text-slate-600 mt-1">Fechas en el eje inferior.</div>
+        <div class="mt-3">
+          <canvas id="chartProg" class="w-full h-44 rounded-2xl border border-slate-200 bg-white"></canvas>
+        </div>
+      `)}
+
+      ${card(`
+        <div class="flex items-center justify-between">
+          <div>
+            <div class="font-semibold">Historial</div>
+            <div class="text-sm text-slate-600">Se puede ver y eliminar.</div>
+          </div>
+          <button id="btnExportAllFromProg" class="text-sm px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50">Exportar</button>
+        </div>
+
+        <div class="mt-3 space-y-2">
+          ${safeList.length ? safeList.slice().sort((a,b)=>safeStr(b.date).localeCompare(safeStr(a.date))).map(e => `
+            <div class="rounded-2xl border border-slate-200 bg-white p-3">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <div class="font-semibold">${esc(e.date)}</div>
+                  <div class="text-sm text-slate-600">
+                    Peso: <b>${esc(e.weight ?? "—")}</b> kg · Cintura: <b>${esc(e.waist ?? "—")}</b> cm
+                  </div>
+                </div>
+                <button type="button" data-delprog="${esc(e.date)}"
+                  class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-sm">
+                  Eliminar
+                </button>
+              </div>
+            </div>
+          `).join("") : `
+            <div class="rounded-2xl border border-dashed border-slate-300 bg-white p-6 text-center">
+              <div class="text-lg">📈</div>
+              <div class="font-semibold mt-2">Aún no hay registros</div>
+              <div class="text-sm text-slate-600 mt-1">Pulsa “Probar funcionamiento visual”.</div>
+            </div>
+          `}
+        </div>
+      `)}
+    </div>
+
+    <div id="photoModal" class="hidden fixed inset-0 bg-black/70 p-4 z-40">
+      <div class="max-w-xl mx-auto bg-white rounded-2xl overflow-hidden">
+        <div class="flex items-center justify-between p-3 border-b border-slate-200">
+          <div>
+            <div class="font-semibold" id="photoModalTitle">Foto</div>
+            <div class="text-xs text-slate-500" id="photoModalDate"></div>
+          </div>
+          <button type="button" id="btnClosePhotoModal" class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-sm">Cerrar</button>
+        </div>
+        <div class="bg-black">
+          <img id="photoModalImg" alt="Foto" class="w-full h-auto object-contain"/>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderDiario(){
+  const has = journal.length > 0;
+  return `
+    <div class="space-y-3">
+      ${card(`
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <div class="font-semibold text-lg">Diario</div>
+            <div class="text-sm text-slate-600 mt-1">Se puede ver o eliminar (no editar).</div>
+          </div>
+          <button type="button" id="btnNewEntry" class="px-3 py-2 rounded-xl bg-slate-900 text-white text-sm font-medium">Nueva</button>
+        </div>
+      `)}
+
+      <div id="entryComposer" class="hidden ${card(`
+        <div class="paper rounded-2xl p-4 border border-slate-200">
+          <div class="flex items-center justify-between">
+            <div class="font-semibold">Nueva entrada</div>
+            <button type="button" id="btnCloseComposer" class="text-sm px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50">Cerrar</button>
+          </div>
+          <div class="mt-3 grid grid-cols-1 gap-2">
+            <input id="inEntryTitle" placeholder="Título (opcional)"
+              class="px-3 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/20"/>
+            <textarea id="inEntryContent" rows="10"
+              placeholder="Escribe aquí… (antojos, ansiedad, victorias, aprendizajes)"
+              class="paper px-3 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/20"></textarea>
+            <div class="flex justify-end">
+              <button type="button" id="btnSaveEntry" class="px-4 py-3 rounded-xl bg-slate-900 text-white font-medium">Guardar entrada</button>
+            </div>
+          </div>
+        </div>
+      `)}"></div>
+
+      ${!has ? card(`
+        <div class="paper rounded-2xl p-8 text-center border border-dashed border-slate-300 bg-white">
+          <div class="text-2xl">✍️</div>
+          <div class="font-semibold mt-2">Tu diario empieza aquí</div>
+          <div class="text-sm text-slate-600 mt-1">Con 2 líneas vale.</div>
+          <button type="button" id="btnStartWriting" class="mt-4 px-4 py-3 rounded-xl bg-slate-900 text-white font-medium">Escribir ahora</button>
+        </div>
+      `) : ""}
+
+      ${has ? card(`
+        <div class="font-semibold">Entradas</div>
+        <div class="mt-3 space-y-2">
+          ${journal.slice().sort((a,b)=>b.createdAt-a.createdAt).map(e => `
+            <div class="rounded-2xl border border-slate-200 bg-white p-3">
+              <div class="flex items-start justify-between gap-2">
+                <div class="flex-1">
+                  <div class="text-xs text-slate-500">${esc(e.date)}</div>
+                  <div class="font-semibold">${esc(e.title || "Sin título")}</div>
+                  <div class="text-sm text-slate-700 mt-1">${esc((e.content||"").slice(0,160))}${(e.content||"").length>160 ? "…" : ""}</div>
+                </div>
+                <div class="flex gap-2">
+                  <button type="button" data-viewentry="${esc(e.id)}" class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-sm">Ver</button>
+                  <button type="button" data-delentry="${esc(e.id)}" class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-sm">Eliminar</button>
+                </div>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      `) : ""}
+    </div>
+
+    <div id="entryModal" class="hidden fixed inset-0 bg-black/60 p-4 z-40">
+      <div class="max-w-xl mx-auto bg-white rounded-2xl overflow-hidden">
+        <div class="flex items-center justify-between p-3 border-b border-slate-200">
+          <div class="font-semibold" id="modalEntryTitle">Entrada</div>
+          <button type="button" id="btnCloseEntry" class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-sm">Cerrar</button>
+        </div>
+        <div class="p-4 paper">
+          <div class="text-xs text-slate-500" id="modalEntryDate"></div>
+          <div class="mt-3 whitespace-pre-wrap text-slate-800" id="modalEntryContent"></div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderAjustes(){
+  const sex = settings.sex;
+  const ref = settings.avgCalories;
+
+  return `
+    <div class="space-y-3">
+      ${card(`
+        <div class="font-semibold text-lg">Calorías de referencia</div>
+        <div class="text-sm text-slate-600 mt-1">Referencia “normal” para guiarte (no es personalizada).</div>
+
+        <div class="mt-4 grid grid-cols-2 gap-2">
+          <button type="button" id="btnSexMan" class="px-4 py-3 rounded-2xl border ${sex==="hombre" ? "bg-slate-900 text-white border-slate-900" : "border-slate-200 bg-white hover:bg-slate-50"} font-medium">Hombre (2500)</button>
+          <button type="button" id="btnSexWoman" class="px-4 py-3 rounded-2xl border ${sex==="mujer" ? "bg-slate-900 text-white border-slate-900" : "border-slate-200 bg-white hover:bg-slate-50"} font-medium">Mujer (2000)</button>
+        </div>
+
+        <div class="mt-3 rounded-2xl border border-slate-200 bg-slate-50 p-3 flex items-center justify-between">
+          <div class="text-sm text-slate-700">Referencia actual</div>
+          <div class="font-semibold">${ref ? `${ref} kcal/día` : "—"}</div>
+        </div>
+      `)}
+
+      ${card(`
+        <div class="font-semibold">Recordatorio visual</div>
+        <div class="mt-3 flex gap-2 items-center">
+          <input id="inReminder" type="time" value="${esc(settings.reminderHour || "21:30")}"
+            class="px-3 py-3 rounded-xl border border-slate-200 bg-white"/>
+          <button type="button" id="btnSaveReminder" class="px-4 py-3 rounded-xl bg-slate-900 text-white font-medium">Guardar</button>
+        </div>
+      `)}
+
+      ${card(`
+        <div class="font-semibold">Reparación</div>
+        <div class="text-sm text-slate-600 mt-1">Si alguna vez se rompe algo, pulsa reparar (no borra nada).</div>
+        <button type="button" id="btnRepair" class="mt-3 w-full px-4 py-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 font-medium">
+          Reparar datos (sin borrar)
+        </button>
+      `)}
+
+      ${card(`
+        <div class="font-semibold">Copia de seguridad</div>
+        <div class="text-sm text-slate-600 mt-1">Exporta/Importa tus datos.</div>
+
+        <div class="mt-4 grid grid-cols-1 gap-2">
+          <button type="button" id="btnExportAll" class="px-4 py-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 font-medium">Exportar datos (JSON)</button>
+          <label class="px-4 py-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 font-medium cursor-pointer">
+            Importar datos (JSON)
+            <input id="inImportAll" type="file" accept="application/json" class="hidden"/>
+          </label>
+        </div>
+      `)}
+
+      ${card(`
+        <div class="font-semibold text-rose-800">RESET TOTAL</div>
+        <div class="text-sm text-slate-700 mt-1">
+          Borra absolutamente todo: <b>datos + fotos</b> en este dispositivo y empiezas de cero.
+        </div>
+        <button type="button" id="btnResetTotal"
+          class="mt-3 w-full px-4 py-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 font-semibold">
+          Borrar todo y empezar de cero
+        </button>
+      `)}
+    </div>
+  `;
+}
+
+/* ---------- Shell ---------- */
+function renderShell(content){
+  const route = getRoute();
+  state.lastRoute = route;
+  persistAll();
+
+  const app = $("#app");
+  app.innerHTML = `
+    <div id="toast" class="hidden fixed top-3 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-slate-900 text-white text-sm shadow-lg">Mensaje</div>
+
+    <header class="safe-top px-4 pt-3 pb-3">
+      <div class="flex items-center justify-between">
+        <div>
+          <h1 class="text-xl font-semibold tracking-tight">Control de peso</h1>
+          <p class="text-sm text-slate-600">Verde: déficit · Rojo: superávit.</p>
+        </div>
+        <a href="https://www.myfitnesspal.com/" target="_blank" rel="noopener"
+           class="text-sm px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50">
+          MyFitnessPal
+        </a>
+      </div>
+    </header>
+
+    ${topTabs(route)}
+
+    <main class="flex-1 px-4 pb-28 pt-3">
+      ${renderReminderBanner()}
+      ${content}
+    </main>
+
+    <nav class="fixed bottom-0 left-0 right-0 bg-white/90 backdrop-blur border-t border-slate-200 safe-bottom z-20">
+      <div class="max-w-xl mx-auto grid grid-cols-4 gap-1 px-3 py-2">
+        ${TABS.map(t => `
+          <a href="#${t.id}" class="flex flex-col items-center justify-center gap-1 py-2 rounded-2xl
+            ${t.id===route ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-50"}">
+            <div class="text-base leading-none">${t.icon}</div>
+            <div class="text-[11px] font-medium">${t.label}</div>
+          </a>
+        `).join("")}
+      </div>
+    </nav>
+  `;
+}
+
+/* ---------- Bindings ---------- */
+function bindHoy(){
+  const t = todayStr();
+  const inNotes = $("#inNotes");
+
+  $("#btnSaveToday")?.addEventListener("click", () => {
+    const consumed = toInt($("#inConsumed")?.value);
+    const active = toInt($("#inActiveBurned")?.value || "0");
+
+    if (consumed == null || consumed < 0) return alert("Escribe un número válido en MyFitnessPal (kcal).");
+    if (active == null || active < 0) return alert("Escribe un número válido en calorías ACTIVAS del reloj (kcal).");
+
+    daily[t] = daily[t] || {};
+    daily[t].consumed = consumed;
+    daily[t].activeBurned = active;
+    daily[t].notes = (inNotes?.value || "").trim();
+    daily[t].updatedAt = Date.now();
+    persistAll();
+    toast("Guardado ✅");
+    render();
+  });
+
+  $("#btnCompliedYes")?.addEventListener("click", () => {
+    daily[t] = daily[t] || {};
+    daily[t].complied = true;
+    daily[t].updatedAt = Date.now();
+    persistAll();
+    toast("Marcado: Sí ✅");
+    render();
+  });
+
+  $("#btnCompliedNo")?.addEventListener("click", () => {
+    daily[t] = daily[t] || {};
+    daily[t].complied = false;
+    daily[t].updatedAt = Date.now();
+    persistAll();
+    toast("Marcado: No ❌");
+    render();
+  });
+
+  inNotes?.addEventListener("blur", () => {
+    daily[t] = daily[t] || {};
+    daily[t].notes = (inNotes.value || "").trim();
+    daily[t].updatedAt = Date.now();
+    persistAll();
+  });
+
+  setTimeout(()=> drawChart14Safe(), 90);
+}
+
+function bindProgreso(){
+  $("#btnDemoVisual")?.addEventListener("click", () => {
+    try{
+      clearLastError();
+      addVisualDemo();
+      toast("Datos de prueba creados ✅");
+      render();
+    }catch(err){
+      recordError(err, "Progreso: demo");
+      toast("Hubo un error. Pulsa Reparar.");
+      render();
+    }
+  });
+
+  $("#btnRepairNow")?.addEventListener("click", () => {
+    clearLastError();
+    repairData();
+    render();
+  });
+
+  $("#btnResetProgOnly")?.addEventListener("click", () => {
+    if (!confirm("Esto borra SOLO los registros de Progreso (peso/cintura). ¿Continuar?")) return;
+    progress = [];
+    clearLastError();
+    persistAll();
+    toast("Progreso reiniciado ✅");
+    render();
+  });
+
+  $("#btnClearErr")?.addEventListener("click", ()=>{ clearLastError(); render(); });
+
+  $("#btnExportAllFromProg")?.addEventListener("click", exportAll);
+
+  $("#formProgress")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+
+    const weightRaw = $("#inWeight")?.value?.trim() || "";
+    const waistRaw  = $("#inWaist")?.value?.trim() || "";
+
+    const weight = Number(String(weightRaw).replace(",", "."));
+    const waist  = Number(String(waistRaw).replace(",", "."));
+
+    const wOk = Number.isFinite(weight) && weight > 0 && weight < 400;
+    const waOk = Number.isFinite(waist) && waist > 0 && waist < 250;
+
+    if (!wOk && !waOk) return alert("Introduce al menos peso o cintura con un número válido.");
+
+    const date = todayStr();
+    const item = {
+      date,
+      weight: wOk ? Math.round(weight*10)/10 : null,
+      waist:  waOk ? Math.round(waist*10)/10 : null
+    };
+
+    const idx = progress.findIndex(p => p.date === date);
+    if (idx >= 0) progress[idx] = item;
+    else progress.push(item);
+
+    repairData({silent:true});
+    persistAll();
+    toast("Registro guardado ✅");
+    render();
+  });
+
+  $$("[data-delprog]").forEach(btn => btn.addEventListener("click", () => {
+    const date = btn.dataset.delprog;
+    const idx = progress.findIndex(p => p.date === date);
+    if (idx < 0) return;
+    if (!confirm(`¿Eliminar registro del ${date}?`)) return;
+
+    progress.splice(idx,1);
+    persistAll();
+    repairData({silent:true});
+    toast("Eliminado 🗑️");
+    render();
+  }));
+
+  // Fotos
+  const pickInitial = $("#pickInitial");
+  const pickCurrent = $("#pickCurrent");
+
+  pickInitial?.addEventListener("change", async () => {
+    const f = pickInitial.files?.[0];
+    pickInitial.value = "";
+    await handlePickPhoto("initial", f);
+  });
+  pickCurrent?.addEventListener("change", async () => {
+    const f = pickCurrent.files?.[0];
+    pickCurrent.value = "";
+    await handlePickPhoto("current", f);
+  });
+
+  // pintar previews ya cargadas en photoUrls
+  setImg($("#imgInitial"), photoUrls.initial);
+  setImg($("#imgCurrent"), photoUrls.current);
+  if (photoUrls.initial) $("#phInitialEmpty")?.classList.add("hidden");
+  if (photoUrls.current) $("#phCurrentEmpty")?.classList.add("hidden");
+
+  $("#btnResetInitial")?.addEventListener("click", resetInitialPhoto);
+  $("#btnResetCurrent")?.addEventListener("click", resetCurrentPhoto);
+
+  $("#btnViewInitial")?.addEventListener("click", ()=> openPhotoModal("initial"));
+  $("#btnViewCurrent")?.addEventListener("click", ()=> openPhotoModal("current"));
+
+  $("#btnClosePhotoModal")?.addEventListener("click", ()=> $("#photoModal")?.classList.add("hidden"));
+  $("#photoModal")?.addEventListener("click", (ev)=>{ if (ev.target?.id==="photoModal") $("#photoModal")?.classList.add("hidden"); });
+
+  setTimeout(()=> drawProgressChartSafe(), 90);
+}
+
+function bindDiario(){
+  const composer = $("#entryComposer");
+  const openComposer = () => composer.classList.remove("hidden");
+  const closeComposer = () => composer.classList.add("hidden");
+
+  $("#btnNewEntry")?.addEventListener("click", openComposer);
+  $("#btnStartWriting")?.addEventListener("click", openComposer);
+  $("#btnCloseComposer")?.addEventListener("click", closeComposer);
+
+  $("#btnSaveEntry")?.addEventListener("click", () => {
+    const title = ($("#inEntryTitle")?.value || "").trim();
+    const content = ($("#inEntryContent")?.value || "").trim();
+    if (!content) return alert("Escribe algo (aunque sea 2 líneas).");
+
+    journal.push({ id: uid(), date: todayStr(), title, content, createdAt: Date.now() });
+    repairData({silent:true});
+    persistAll();
+    toast("Entrada guardada ✅");
+    closeComposer();
+    render();
+  });
+
+  $$("[data-viewentry]").forEach(btn => btn.addEventListener("click", () => {
+    const id = btn.dataset.viewentry;
+    const e = journal.find(x => x.id === id);
+    if (!e) return;
+    $("#modalEntryTitle").textContent = e.title || "Sin título";
+    $("#modalEntryDate").textContent = e.date;
+    $("#modalEntryContent").textContent = e.content || "";
+    $("#entryModal").classList.remove("hidden");
+  }));
+
+  $("#btnCloseEntry")?.addEventListener("click", ()=>$("#entryModal").classList.add("hidden"));
+  $("#entryModal")?.addEventListener("click", (ev)=>{ if (ev.target.id==="entryModal") $("#entryModal").classList.add("hidden"); });
+
+  $$("[data-delentry]").forEach(btn => btn.addEventListener("click", () => {
+    const id = btn.dataset.delentry;
+    if (!confirm("¿Eliminar esta entrada?")) return;
+    journal = journal.filter(x => x.id !== id);
+    repairData({silent:true});
+    persistAll();
+    toast("Entrada eliminada 🗑️");
+    render();
+  }));
+}
+
+function bindAjustes(){
+  $("#btnSexMan")?.addEventListener("click", () => {
+    settings.sex = "hombre";
+    settings.avgCalories = avgBySex("hombre");
+    persistAll(); toast("Guardado ✅"); render();
+  });
+  $("#btnSexWoman")?.addEventListener("click", () => {
+    settings.sex = "mujer";
+    settings.avgCalories = avgBySex("mujer");
+    persistAll(); toast("Guardado ✅"); render();
+  });
+
+  $("#btnSaveReminder")?.addEventListener("click", () => {
+    settings.reminderHour = $("#inReminder")?.value || "21:30";
+    persistAll(); toast("Guardado ✅"); render();
+  });
+
+  $("#btnRepair")?.addEventListener("click", () => {
+    clearLastError();
+    repairData();
+    render();
+  });
+
+  $("#btnExportAll")?.addEventListener("click", exportAll);
+  $("#inImportAll")?.addEventListener("change", importAll);
+
+  $("#btnResetTotal")?.addEventListener("click", resetAllAbsolutely);
+}
+
+/* ---------- Render (async por fotos en Progreso) ---------- */
+async function render(){
+  const route = getRoute();
+  try{
+    repairData({silent:true});
+
+    let content = "";
+    if (route === "hoy") content = renderHoy();
+    if (route === "diario") content = renderDiario();
+    if (route === "ajustes") content = renderAjustes();
+    if (route === "progreso") content = await renderProgresoAsync();
+
+    renderShell(content);
+
+    if (route === "hoy") bindHoy();
+    if (route === "progreso") bindProgreso();
+    if (route === "diario") bindDiario();
+    if (route === "ajustes") bindAjustes();
+
+    if (route === "hoy") setTimeout(()=>drawChart14Safe(), 90);
+    if (route === "progreso") setTimeout(()=>drawProgressChartSafe(), 90);
+
+  } catch(err){
+    recordError(err, "Render global");
+    renderShell(card(`
+      <div class="font-semibold text-rose-800">Error inesperado</div>
+      <div class="text-sm text-slate-700 mt-2">${esc(state.lastErrorMsg || "Desconocido")}</div>
+      <div class="mt-3">
+        <a href="#ajustes" class="inline-block px-4 py-3 rounded-xl bg-slate-900 text-white font-medium">Ir a Ajustes</a>
+      </div>
+    `));
+  }
+}
+
+/* ---------- Events ---------- */
+window.addEventListener("hashchange", ()=> render());
+window.addEventListener("resize", ()=>{
+  const r = getRoute();
+  if (r === "hoy") drawChart14Safe();
+  if (r === "progreso") drawProgressChartSafe();
+});
+window.addEventListener("error", (e)=> recordError(e?.error || e?.message || "error", "window.error"));
+window.addEventListener("unhandledrejection", (e)=> recordError(e?.reason || "promise rejection", "unhandledrejection"));
+
+/* ---------- Start ---------- */
+(async function start(){
+  if (!location.hash) setRoute(state.lastRoute || "hoy");
+  repairData({silent:true});
+  persistAll();
+  await render();
+})();
+</script>
+</body>
+</html>
